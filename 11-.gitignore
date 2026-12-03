@@ -1,0 +1,11 @@
+# Never commit financial backups or data
+*.json
+!manifest.webmanifest
+*.warshti
+*.wbak
+backups/
+tests/
+*.jpg
+*.jpeg
+*.heic
+node_modules/
