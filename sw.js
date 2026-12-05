@@ -1,5 +1,5 @@
 /* WARSHTI service worker
-   Version: warshti-v2 (2026-12-04) - offline hardening + safe cache lifecycle + self-heal
+   Version: warshti-v3 (2026-12-05) - offline hardening + safe cache lifecycle + self-heal
 
    Rules this file must keep:
    1) Cache names carry the "warshti-" prefix. This worker only reads, writes or deletes
@@ -13,7 +13,7 @@
       It is removed only after this version is proven complete and has served the app.
 */
 const PREFIX = 'warshti-';
-const VERSION = 'warshti-v2';
+const VERSION = 'warshti-v3';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -64,11 +64,11 @@ async function fetchAndStore(cache, href) {
   if (!cache) return false;
   try {
     const res = await fetch(freshInput(href));
-    if (res && res.ok) { await putSafe(cache, href, res); return true; }
+    if (res && res.ok) return await putSafe(cache, href, res);
   } catch (_) {}
   try {
     const res = await fetch(href);
-    if (res && res.ok) { await putSafe(cache, href, res); return true; }
+    if (res && res.ok) return await putSafe(cache, href, res);
   } catch (_) {}
   return false;
 }
