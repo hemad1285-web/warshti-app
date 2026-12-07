@@ -1,5 +1,6 @@
 /* WARSHTI service worker
-   Version: warshti-v3 (2026-12-05) - offline hardening + safe cache lifecycle + self-heal
+   Version: warshti-v4 (2026-12-08) - source-bound cache retirement (concurrency fix)
+   Newer-version protection: a cache newer than this one is never deleted.
 
    Rules this file must keep:
    1) Cache names carry the "warshti-" prefix. This worker only reads, writes or deletes
@@ -11,9 +12,11 @@
       are best effort and never sink the install.
    5) The previous cache is NOT deleted by the activation that installs this version.
       It is removed only after this version is proven complete and has served the app.
+   6) Only caches strictly OLDER than this version are ever retired. A cache whose version
+      number is above this version's is never deleted, whatever else happens.
 */
 const PREFIX = 'warshti-';
-const VERSION = 'warshti-v3';
+const VERSION = 'warshti-v4';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -29,6 +32,13 @@ const CORE = ['index.html', 'style.css', 'core.js', 'app.js'];
 const OPTIONAL = ['manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
 const abs = (p) => new URL(p, SCOPE_URL).href;
+
+// Numeric order of a cache name: "warshti-v7" -> 7. Anything that does not carry a
+// readable number returns null and is never treated as older.
+function versionNum(name) {
+  const m = /^warshti-v(\d+)$/.exec(String(name || ''));
+  return m ? parseInt(m[1], 10) : null;
+}
 
 /* ---------- helpers ---------- */
 
@@ -90,9 +100,24 @@ function fetchWithTimeout(input, ms) {
 async function isComplete(cache) {
   if (!cache) return false;
   for (const f of CORE) {
-    if (!(await matchUrl(cache, abs(f)))) return false;
+    const hit = await matchUrl(cache, abs(f));
+    if (!hit || !hit.ok) return false;
   }
   return true;
+}
+
+// Complete is not the same as usable: the shell itself has to be a real HTML page,
+// not an error page and not an empty body.
+async function shellServable(cache) {
+  if (!cache) return false;
+  const hit = (await matchUrl(cache, ROOT_HREF)) || (await matchUrl(cache, INDEX_HREF));
+  if (!hit || !hit.ok) return false;
+  const type = (hit.headers && hit.headers.get('content-type')) || '';
+  if (type && type.indexOf('text/html') === -1) return false;
+  try {
+    const body = await hit.clone().text();
+    return body.length > 0 && /<html|<!doctype/i.test(body);
+  } catch (_) { return false; }
 }
 
 // The shell lives under both "/warshti-app/" and "/warshti-app/index.html".
@@ -104,17 +129,51 @@ async function ensureShellKeys(cache) {
 }
 
 let cleanupDone = false;
+// A proof (a page served from this version's own complete, usable cache) only arms a
+// timer. The deletion itself runs in that timer's own task, never inside a request that
+// serves a page, and only after a quiet window in which no page was served from the old
+// cache. If the worker is terminated before the timer runs, nothing is deleted and the
+// next proven load arms it again: the failure direction is always "the old cache stays".
+let retireProven = false;
+let retireTimer = null;
+let docInFlight = 0;
+// Bumped by every page request, so a retirement that was already awaiting can tell that
+// a request happened in between.
+let docEpoch = 0;
+const RETIRE_QUIET_MS = 8000;
 
-// Remove older "warshti-*" caches, but only once this version is complete and has
-// already served the app. Nothing outside the "warshti-" prefix is ever touched.
-async function cleanupOldCaches() {
+function armRetire() {
+  if (cleanupDone || !retireProven) return;
+  if (retireTimer) { try { clearTimeout(retireTimer); } catch (_) {} }
+  retireTimer = setTimeout(() => { retireTimer = null; retireNow(); }, RETIRE_QUIET_MS);
+}
+
+// Runs in its own task. Nothing outside the "warshti-" prefix is ever touched, and
+// nothing newer than this version is ever deleted.
+async function retireNow() {
   if (cleanupDone) return false;
+  // Entry guard: a page request is being served right now.
+  if (docInFlight > 0) { armRetire(); return false; }
+  const epoch = docEpoch;
   try {
     const cache = await openCache(VERSION);
-    if (!(await isComplete(cache))) return false;
+    if (!(await isComplete(cache)) || !(await shellServable(cache))) return false;
     const keys = await caches.keys();
-    const old = keys.filter((k) => k.indexOf(PREFIX) === 0 && k !== VERSION);
-    await Promise.all(old.map((k) => caches.delete(k)));
+    // Newer-version protection, independent of the race fix above: only a cache this
+    // version can prove is older may be retired. A cache numbered above VERSION (a
+    // rollback to an older worker, or a newer worker that already installed) stays.
+    const mine = versionNum(VERSION);
+    const retirable = keys.filter((k) => {
+      if (k.indexOf(PREFIX) !== 0 || k === VERSION) return false;
+      const n = versionNum(k);
+      return mine !== null && n !== null && n < mine;
+    });
+    if (!retirable.length) { cleanupDone = true; return true; }
+    // Last gate. Nothing awaits between this check and the delete calls below, so no
+    // page request can start in that gap; the epoch catches a request that started and
+    // finished while this function was awaiting.
+    if (docInFlight > 0 || docEpoch !== epoch) { armRetire(); return false; }
+    await Promise.all(retirable.map((k) => caches.delete(k)));
     cleanupDone = true;
     return true;
   } catch (_) {
@@ -152,7 +211,7 @@ async function matchShell(cache, req) {
   const order = [req && req.url, ROOT_HREF, INDEX_HREF];
   for (const href of order) {
     const hit = await matchUrl(cache, href);
-    if (hit) return hit;
+    if (hit) return { res: hit, source: 'current' };
   }
   // Still inside the overlap window: the previous warshti cache can serve the shell.
   try {
@@ -160,7 +219,7 @@ async function matchShell(cache, req) {
     for (const k of keys) {
       const c = await caches.open(k);
       const hit = (await matchUrl(c, ROOT_HREF)) || (await matchUrl(c, INDEX_HREF));
-      if (hit) return hit;
+      if (hit) return { res: hit, source: 'previous' };
     }
   } catch (_) {}
   return null;
@@ -238,15 +297,26 @@ self.addEventListener('fetch', (e) => {
 });
 
 async function handleDocument(req) {
+  docInFlight += 1;
+  docEpoch += 1;
   try {
     const cache = await openCache(VERSION);
     const hit = await matchShell(cache, req);
     if (hit) {
-      // Served from this cache: if it is incomplete, top it up in the background.
-      if (!(await isComplete(cache))) healIfNeeded();
-      // Served from the new cache: it is proven usable, so the old one can go.
-      cleanupOldCaches();
-      return hit;
+      // Completeness is decided once, at serve time. A heal that finishes later in this
+      // same request must not retroactively become a reason to retire the old version.
+      const complete = await isComplete(cache);
+      if (!complete) healIfNeeded();
+      if (!cleanupDone) {
+        if (hit.source === 'current' && complete) {
+          if (!retireProven) retireProven = await shellServable(cache);
+          if (retireProven) armRetire();
+        } else if (retireProven) {
+          // This page came from the old cache, so it is still needed: restart the window.
+          armRetire();
+        }
+      }
+      return hit.res;
     }
 
     const res = await fetchWithTimeout(freshInput(req.url), 8000);
@@ -257,6 +327,7 @@ async function handleDocument(req) {
     }
     if (res) return res;
   } catch (_) {}
+  finally { docInFlight -= 1; }
 
   return offlinePage();
 }
