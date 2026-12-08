@@ -4,6 +4,7 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const F=WC.fmt,egp=p=>F(p)+' ج.م';
 const LISTS=WC.LISTS,STORES=LISTS.concat(['images']);
+const COUNT_STORES=LISTS.filter(s=>s!=='audit').concat(['images']);
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,8);
 const clone=o=>o?JSON.parse(JSON.stringify(o)):null;
 const today=()=>WC.dk(Date.now());
@@ -350,7 +351,7 @@ function vBackup(){
   return '<div class="top"><h1>النسخ الاحتياطي</h1>'+backBtn()+'</div>'+
    '<div class="banner">النسخة فيها كل بيانات مشروعاتك وصورها. احفظها في مكان خاص (iCloud / الملفات) ومحمية بكلمة سر. ممنوع ترفعها على GitHub أو أي مكان عام.</div>'+
    '<div class="card"><span class="sub">آخر نسخة احتياطية</span><div><b id="lastbk">'+(META.lastBackup?fdt(META.lastBackup):'لم تؤخذ نسخة بعد')+'</b></div></div>'+
-   '<div class="menu" style="margin-top:12px"><button data-act="export">تصدير نسخة (ملف)</button><button data-act="share">مشاركة النسخة (حفظ في الملفات)</button><button data-act="import">استيراد نسخة</button><button data-act="wipe" style="color:var(--red)">مسح كل البيانات</button></div>'+
+   '<div class="menu" style="margin-top:12px"><button data-act="export">تصدير نسخة (ملف)</button><button data-act="share">مشاركة النسخة (حفظ في الملفات)</button><button data-act="import">استيراد نسخة</button>'+(META.preChange&&META.preChange.at&&META.preChange.snap?'<button data-act="undo-import">التراجع عن آخر استبدال ('+esc(fdt(META.preChange.at))+')</button>':'')+'<button data-act="wipe" style="color:var(--red)">مسح كل البيانات</button></div>'+
    '<input type="file" id="impfile" accept=".json,application/json" hidden>';
 }
 function auditSummary(e){const o=e.after||e.before||{};return (o.name||o.desc||o.note||o.kind||'')+(e.note?' · '+e.note:'');}
@@ -527,15 +528,31 @@ async function doExport(share){
   else{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),4000);}
   await putMeta('lastBackup',Date.now());toast('تم تجهيز النسخة');render();
 }
-async function replaceAll(data,why){
-  const pre=await snapshot();await putMeta('preChange',{why,at:Date.now(),snap:pre});
+async function recordCounts(){const o={};for(const s of COUNT_STORES)o[s]=(await getAll(s)).length;return o;}
+async function replaceAll(data,why,noPre){
+  if(!noPre){const pre=await snapshot();await putMeta('preChange',{why:why,at:Date.now(),snap:pre,h:await sha256Hex(canonical(pre))});}
   const t=tx(STORES,'readwrite');
-  STORES.forEach(s=>t.objectStore(s).clear());
-  LISTS.forEach(s=>(data[s]||[]).forEach(o=>t.objectStore(s).put(o)));
-  (data.images||[]).forEach(o=>t.objectStore('images').put(o));
-  await done(t);IMG.clear();
+  try{
+    STORES.forEach(s=>t.objectStore(s).clear());
+    LISTS.forEach(s=>(data[s]||[]).forEach(o=>t.objectStore(s).put(o)));
+    (data.images||[]).forEach(o=>t.objectStore('images').put(o));
+  }catch(e){try{t.abort();}catch(_){}if(!noPre)await putMeta('preChange',null);await loadAll();return false;}
+  try{await done(t);}catch(e){if(!noPre)await putMeta('preChange',null);await loadAll();return false;}
+  IMG.clear();
   await loadAll();
+  if(!noPre&&META.preChange){const c=await recordCounts();META.preChange.base=c;await putMeta('preChange',META.preChange);}
+  return true;
 }
+function imagePayloadState(v){
+  const pre='data:image/jpeg;base64,';
+  if(typeof v!=='string'||!v)return 'missing';
+  if(v.slice(0,pre.length)!==pre)return 'corrupt';
+  let bin;try{bin=atob(v.slice(pre.length));}catch(e){return 'corrupt';}
+  if(bin.length<64)return 'corrupt';
+  if(!(bin.charCodeAt(0)===0xFF&&bin.charCodeAt(1)===0xD8&&bin.charCodeAt(2)===0xFF))return 'corrupt';
+  return '';
+}
+function badImagePayload(v){return imagePayloadState(v)==='missing';}
 async function doImport(file){
   let o;
   try{o=JSON.parse(await file.text());}catch(e){return toast('الملف غير صالح');}
@@ -547,10 +564,19 @@ async function doImport(file){
   const bad=WC.validate(o);
   if(bad)return toast('مرفوض: '+bad);
   const d=o.data;
-  if(!await confirmSheet('استبدال البيانات','النسخة فيها '+d.projects.length+' مشروع و'+d.tasks.length+' مهمة و'+d.photos.length+' صورة. هيتم استبدال كل بياناتك الحالية (وبيتحفظ نسخة قبل الاستبدال داخل التطبيق).','استبدال',true))return;
-  await replaceAll(d,'import');
+  if(d.images!=null&&!Array.isArray(d.images))return toast('مرفوض: قائمة الصور في الملف مش صالحة');
+  const il=Array.isArray(d.images)?d.images:[];
+  const corr=il.filter(x=>x&&typeof x.id==='string'&&x.id&&imagePayloadState(x.data)==='corrupt');
+  if(corr.length){const cn=corr.slice(0,3).map(x=>x.id).join('، ')+(corr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف: '+corr.length+' ملف صورة في النسخة تالف ('+cn+'). مفيش أي حاجة اتغيرت.');}
+  const badi=il.filter(x=>!x||typeof x.id!=='string'||!x.id||badImagePayload(x.data));
+  if(badi.length){const bn=badi.slice(0,3).map(x=>(x&&x.id)||'صورة').join('، ')+(badi.length>3?' وغيرها':'');return toast('الاستيراد اتوقف: '+badi.length+' ملف صورة في النسخة من غير بيانات ('+bn+'). مفيش أي حاجة اتغيرت.');}
+  const iid=new Set((d.images||[]).map(x=>x&&x.id));
+  const miss=d.photos.filter(p=>p.imgId&&!iid.has(p.imgId));
+  const mn=miss.slice(0,3).map(p=>{const pr=d.projects.find(x=>x.id===p.projectId);return (pr?pr.name:'مشروع')+' '+(WC.STAGE[p.stage]||'')+' '+(p.date||'');}).join('، ')+(miss.length>3?' وغيرها':'');
+  if(!await confirmSheet('استبدال البيانات','النسخة فيها '+d.projects.length+' مشروع و'+d.tasks.length+' مهمة و'+d.photos.length+' صورة و'+il.length+' ملف صورة. هيتم استبدال كل بياناتك الحالية (وبيتحفظ نسخة قبل الاستبدال داخل التطبيق).'+(miss.length?' ⚠ '+miss.length+' صورة من '+d.photos.length+' ملفها مش موجود جوه النسخة ('+mn+'): هتتستورد من غير الصورة.':''),'استبدال',true))return;
+  if(!await replaceAll(d,'import'))return toast('الاستيراد ماحصلش ومفيش أي حاجة اتغيرت — البيانات القديمة زي ما هي');
   await log('import','data','',null,null,'استيراد نسخة: '+d.projects.length+' مشروع');
-  toast('تم الاستيراد');V.v='home';render();
+  toast('تم الاستيراد'+(miss.length?' — '+miss.length+' صورة من غير ملف':''));V.v='home';render();
 }
 /* ---------- deletes ---------- */
 async function delProject(id){
@@ -561,6 +587,29 @@ async function delProject(id){
   await remove('projects',id);toast('تم الحذف');V.v='projects';render();
 }
 async function afterDel(){closeSheet();toast('تم الحذف');render();}
+async function undoImport(){
+  const pre=META.preChange;
+  if(!pre||!pre.snap||!pre.snap.data)return toast('مفيش استبدال سابق تتراجع عنه');
+  if(pre.snap.app!=='WARSHTI')return toast('النسخة المحفوظة محفوظة من تطبيق تاني ('+pre.snap.app+') — التراجع اتوقف');
+  const bad=WC.validate(pre.snap);
+  if(bad)return toast('النسخة المحفوظة تالف ('+bad+') — التراجع اتوقف، مفيش أي حاجة اتغيرت');
+  const unverified=!pre.h;
+  if(!unverified&&(await sha256Hex(canonical(pre.snap)))!==pre.h)return toast('بصمة النسخة المحفوظة مش مطابقة للي اتكتب وقت الحفظ — التراجع اتوقف');
+  const d=pre.snap.data,want={};
+  for(const s of STORES)want[s]=((d[s])||[]).length;
+  const base=pre.base;
+  const baseOk=base&&typeof base==='object'&&COUNT_STORES.every(k=>Number.isInteger(base[k])&&base[k]>=0);
+  const cur=baseOk?await recordCounts():null;
+  const added=baseOk?COUNT_STORES.reduce((n,k)=>n+Math.max(0,(cur[k]||0)-(base[k]||0)),0):null;
+  if(!await confirmSheet('التراجع','هيرجع كل شيء لحالته قبل آخر '+(pre.why==='wipe'?'مسح':'استبدال')+' ('+fdt(pre.at)+'). '+(unverified?'النسخة المحفوظة دي ملهاش بصمة تحقق، فمش ممكن أتأكد إنها اتلفت أو اتغيرت. ':'')+(added===null?'مش قادر أتأكد من عدد السجلات اللي اتضافت بعد الاستبدال (النسخة المحفوظة دي قديمة أو الحفظ ما اكتملش)، فمش هتشوف رقم. لو ضفت أي حاجة بعد الاستبدال ممكن تضيع لو كملت.':added?'الاستبدال نفسه هيتشال وترجع بياناتك اللي كانت قبله، وكمان هيتشال '+added+' سجل اتضاف بعد الاستبدال، وأي تعديل عملته عليه هيرجع لحاله القديمة.':'الاستبدال نفسه هيتشال وترجع بياناتك اللي كانت قبله. مفيش سجلات اتضافت بعد الاستبدال، بس أي تعديل عملته عليه هيرجع لحاله القديمة.')+' التراجع نفسه مش بيتراجع.','تراجع',true))return;
+  if(!await replaceAll(d,'undo',true))return toast('التراجع ماحصلش ومفيش أي حاجة اتغيرت — النسخة المحفوظة لسه موجودة');
+  const got={};for(const s of LISTS)got[s]=(S[s]||[]).length;got.images=(await getAll('images')).length;
+  const miss=Object.keys(want).filter(k=>got[k]!==want[k]);
+  if(miss.length){await log('undo','data','',null,null,'التراجع لم يكتمل: '+miss.join('، '));return toast('التراجع لم يكتمل ('+miss.join('، ')+') — النسخة المحفوظة لسه موجودة');}
+  await putMeta('preChange',null);
+  await log('undo','data','',null,null,'تراجع عن آخر '+(pre.why==='wipe'?'مسح':'استبدال'));
+  toast('تم التراجع');V.v='backup';render();
+}
 /* ---------- events ---------- */
 function preset(el){const p={};if(el.dataset.id)p.projectId=el.dataset.id;if(el.dataset.zone)p.zoneId=el.dataset.zone;if(el.dataset.task)p.taskId=el.dataset.task;
   if(!p.projectId&&sc())p.projectId=sc();return p;}
@@ -625,10 +674,11 @@ document.addEventListener('click',async e=>{
   else if(a==='export')doExport(false);
   else if(a==='share')doExport(true);
   else if(a==='import'){$('#impfile').click();}
+  else if(a==='undo-import')undoImport();
   else if(a==='wipe'){
     if(await confirmSheet('مسح كل البيانات','هيتمسح كل شيء من الجهاز (المشروعات والمهام والصور). هتتحفظ نسخة قبل المسح داخل التطبيق. خد نسخة احتياطية الأول لو مش متأكد.','مسح كل شيء',true)){
       const empty={};LISTS.forEach(k=>empty[k]=[]);
-      await replaceAll(empty,'wipe');
+      if(!await replaceAll(empty,'wipe'))return toast('المسح ماحصلش ومفيش أي حاجة اتغيرت');
       await putMeta('seeded',0);await seed();await log('wipe','data','',null,null,'مسح كل البيانات');toast('تم المسح');V.v='home';render();
     }
   }
