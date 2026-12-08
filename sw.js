@@ -16,7 +16,7 @@
       number is above this version's is never deleted, whatever else happens.
 */
 const PREFIX = 'warshti-';
-const VERSION = 'warshti-v5';
+const VERSION = 'warshti-v6';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
