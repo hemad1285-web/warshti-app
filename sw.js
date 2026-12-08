@@ -1,5 +1,5 @@
 /* WARSHTI service worker
-   Version: warshti-v4 (2026-12-08) - source-bound cache retirement (concurrency fix)
+   Version: warshti-v5 (2026-12-08) - app.js moves to backup format v2; version bumped so this worker refetches core.js and app.js into a fresh cache
    Newer-version protection: a cache newer than this one is never deleted.
 
    Rules this file must keep:
@@ -16,7 +16,7 @@
       number is above this version's is never deleted, whatever else happens.
 */
 const PREFIX = 'warshti-';
-const VERSION = 'warshti-v4';
+const VERSION = 'warshti-v5';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
