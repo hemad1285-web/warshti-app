@@ -543,6 +543,29 @@ async function replaceAll(data,why,noPre){
   if(!noPre&&META.preChange){const c=await recordCounts();META.preChange.base=c;await putMeta('preChange',META.preChange);}
   return true;
 }
+/* Completeness: magic bytes and a successful atob() accept a file cut short mid-payload.
+   Walk the JPEG to its real end: segments, then entropy data up to the EOI marker. */
+function jpegComplete(b){
+const n=b.length,at=i=>b.charCodeAt(i);
+let p=2,sof=false,sos=false;
+while(p+1<n){
+if(at(p)!==0xFF)return false;
+let m=at(p+1);
+while(m===0xFF&&p+2<n){p++;m=at(p+1);}
+if(m===0xD9)return sof&&sos;
+if(m===0x01||(m>=0xD0&&m<=0xD7)){p+=2;continue;}
+if(p+4>n)return false;
+const len=(at(p+2)<<8)|at(p+3);
+if(len<2||p+2+len>n)return false;
+if(m>=0xC0&&m<=0xCF&&m!==0xC4&&m!==0xC8&&m!==0xCC)sof=true;
+p+=2+len;
+if(m!==0xDA)continue;
+sos=true;
+while(p+1<n&&!(at(p)===0xFF&&at(p+1)!==0x00&&at(p+1)!==0xFF&&!(at(p+1)>=0xD0&&at(p+1)<=0xD7)))p++;
+if(p+1>=n)return false;
+}
+return false;
+}
 function imagePayloadState(v){
   const pre='data:image/jpeg;base64,';
   if(typeof v!=='string'||!v)return 'missing';
@@ -550,6 +573,7 @@ function imagePayloadState(v){
   let bin;try{bin=atob(v.slice(pre.length));}catch(e){return 'corrupt';}
   if(bin.length<64)return 'corrupt';
   if(!(bin.charCodeAt(0)===0xFF&&bin.charCodeAt(1)===0xD8&&bin.charCodeAt(2)===0xFF))return 'corrupt';
+  if(!jpegComplete(bin))return 'corrupt';
   return '';
 }
 function badImagePayload(v){return imagePayloadState(v)==='missing';}
@@ -566,10 +590,11 @@ async function doImport(file){
   const d=o.data;
   if(d.images!=null&&!Array.isArray(d.images))return toast('مرفوض: قائمة الصور في الملف مش صالحة');
   const il=Array.isArray(d.images)?d.images:[];
+  const ilabel=x=>{const p=(d.photos||[]).find(p=>p&&p.imgId===x.id),pr=p?(d.projects||[]).find(y=>y.id===p.projectId):null;const lb=((pr?pr.name+' ':'')+(p?((WC.STAGE[p.stage]||'')+' '+(p.date||'')):'')).trim();return (lb?lb+' ':'')+'['+x.id+']';};
   const corr=il.filter(x=>x&&typeof x.id==='string'&&x.id&&imagePayloadState(x.data)==='corrupt');
-  if(corr.length){const cn=corr.slice(0,3).map(x=>x.id).join('، ')+(corr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف: '+corr.length+' ملف صورة في النسخة تالف ('+cn+'). مفيش أي حاجة اتغيرت.');}
+  if(corr.length){const cn=corr.slice(0,3).map(ilabel).join('، ')+(corr.length>3?' وغيرها':'');return toast('الاستيراد اتوقف (WARSHTI): '+corr.length+' ملف صورة في النسخة تالف. السجل: '+cn+'. المرفق: ملف الصورة. مفيش أي حاجة اتغيرت.');}
   const badi=il.filter(x=>!x||typeof x.id!=='string'||!x.id||badImagePayload(x.data));
-  if(badi.length){const bn=badi.slice(0,3).map(x=>(x&&x.id)||'صورة').join('، ')+(badi.length>3?' وغيرها':'');return toast('الاستيراد اتوقف: '+badi.length+' ملف صورة في النسخة من غير بيانات ('+bn+'). مفيش أي حاجة اتغيرت.');}
+  if(badi.length){const bn=badi.slice(0,3).map(x=>(x&&x.id)?ilabel(x):'صورة').join('، ')+(badi.length>3?' وغيرها':'');return toast('الاستيراد اتوقف (WARSHTI): '+badi.length+' ملف صورة في النسخة من غير بيانات. السجل: '+bn+'. المرفق: ملف الصورة. مفيش أي حاجة اتغيرت.');}
   const iid=new Set((d.images||[]).map(x=>x&&x.id));
   const miss=d.photos.filter(p=>p.imgId&&!iid.has(p.imgId));
   const mn=miss.slice(0,3).map(p=>{const pr=d.projects.find(x=>x.id===p.projectId);return (pr?pr.name:'مشروع')+' '+(WC.STAGE[p.stage]||'')+' '+(p.date||'');}).join('، ')+(miss.length>3?' وغيرها':'');
